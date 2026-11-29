@@ -101,6 +101,8 @@ jobs:
           cat > gradle.properties <<'EOF'
           APP_VERSION_CODE=170
           APP_VERSION_NAME=1.7.0-preset
+          android.useAndroidX=true
+          android.enableJetifier=true
           org.gradle.jvmargs=-Xmx2048m
           org.gradle.parallel=true
           org.gradle.caching=true
