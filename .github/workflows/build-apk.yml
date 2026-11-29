@@ -13,8 +13,6 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      M3U_URL: https://iptv.fnofno.com/WAA7788waa/interface.m3u
-      EPG_URL: https://iptv.fnofno.com/WAA7788waa/playback.xml
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
@@ -48,51 +46,176 @@ jobs:
           echo "Installed SDK packages:"
           ls "$ANDROID_HOME/platforms" | grep -E '^android-34$' || true
 
-      - name: Inject preset M3U/EPG URLs
+      - name: Install splash image and bundled playlist into source tree
+        run: |
+          set -e
+          # 开屏图（1920x1080，nodpi 避免被密度缩放）
+          mkdir -p LiteTV/app/src/main/res/drawable-nodpi
+          cp assets/splash.png LiteTV/app/src/main/res/drawable-nodpi/splash_image.png
+          # 内置 M3U 列表
+          mkdir -p LiteTV/app/src/main/assets/playlists
+          cp assets/channels.m3u LiteTV/app/src/main/assets/playlists/default.m3u
+          echo "splash.png bytes: $(stat -c%s LiteTV/app/src/main/res/drawable-nodpi/splash_image.png)"
+          echo "channels.m3u bytes: $(stat -c%s LiteTV/app/src/main/assets/playlists/default.m3u)"
+
+      - name: Inject all customizations
         working-directory: LiteTV
         run: |
           python3 - <<'PY'
-          import os
           from pathlib import Path
 
-          m3u = os.environ['M3U_URL']
-          epg = os.environ['EPG_URL']
+          def patch(path, old, new, label):
+              p = Path(path)
+              t = p.read_text(encoding='utf-8')
+              if old not in t:
+                  raise SystemExit('PATTERN NOT FOUND [' + label + '] in ' + path)
+              p.write_text(t.replace(old, new, 1), encoding='utf-8')
+              print('patched:', label)
 
-          config = Path('app/src/main/java/com/cabletv/player/config/AppConfig.java')
-          text = config.read_text(encoding='utf-8')
+          # ---------- 1. 启动开屏图：windowBackground ----------
+          Path('app/src/main/res/drawable/splash_background.xml').write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <item android:drawable="@android:color/black" />\n'
+              '    <item>\n'
+              '        <bitmap android:src="@drawable/splash_image"\n'
+              '                android:gravity="center"\n'
+              '                android:scaleType="centerCrop" />\n'
+              '    </item>\n'
+              '</layer-list>\n', encoding='utf-8')
 
-          old_epg = 'private static final String DEFAULT_EPG_URL = "";'
-          new_epg = (
-              'private static final String DEFAULT_EPG_URL =\n'
-              f'            "{epg}";'
-          )
-          if old_epg not in text:
-              raise SystemExit('DEFAULT_EPG_URL pattern not found')
-          text = text.replace(old_epg, new_epg, 1)
+          patch('app/src/main/res/values/styles.xml',
+                '    <style name="AppTheme" parent="Theme.Leanback">\n'
+                '        <item name="colorPrimary">@color/colorPrimary</item>',
+                '    <style name="AppTheme" parent="Theme.Leanback">\n'
+                '        <item name="android:windowBackground">@drawable/splash_background</item>\n'
+                '        <item name="colorPrimary">@color/colorPrimary</item>',
+                'splash-window-background')
 
-          old_m3u = 'return read(M3U_URL_KEY, "");'
-          new_m3u = (
-              'return read(M3U_URL_KEY,\n'
-              f'                "{m3u}");'
-          )
-          if old_m3u not in text:
-              raise SystemExit('getM3uUrl pattern not found')
-          text = text.replace(old_m3u, new_m3u, 1)
+          # ---------- 2. 缓冲优化 ----------
+          patch('player/src/main/java/xyz/doikki/videoplayer/exo/ExoMediaPlayer.java',
+                '.setBufferDurationsMs(1_500, 12_000, 500, 1_500)',
+                '.setBufferDurationsMs(1_000, 8_000, 250, 750)',
+                'buffer-durations')
+          patch('player/src/main/java/xyz/doikki/videoplayer/exo/ExoMediaPlayer.java',
+                '.setTargetBufferBytes(8 * 1024 * 1024)',
+                '.setTargetBufferBytes(4 * 1024 * 1024)',
+                'target-buffer-bytes')
+          patch('player/src/main/java/xyz/doikki/videoplayer/exo/ExoMediaPlayer.java',
+                '.setForceHighestSupportedBitrate(true);',
+                '.setForceHighestSupportedBitrate(false)\n'
+                '                    .setMaxVideoBitrate(4_000_000);',
+                'no-force-highest-bitrate')
 
-          config.write_text(text, encoding='utf-8')
+          # ---------- 3. HLS live edge 起播偏移 ----------
+          patch('player/src/main/java/xyz/doikki/videoplayer/exo/ExoMediaSourceHelper.java',
+                '            case C.TYPE_HLS:\n'
+                '                return new HlsMediaSource.Factory(factory)\n'
+                '                        .setLoadErrorHandlingPolicy(new HlsErrorHandlingPolicy())  // 设置自定义错误处理策略，跳过坏的切片\n'
+                '                        .createMediaSource(MediaItem.fromUri(contentUri));',
+                '            case C.TYPE_HLS:\n'
+                '                MediaItem hlsItem = new MediaItem.Builder()\n'
+                '                        .setUri(contentUri)\n'
+                '                        .setLiveConfiguration(new MediaItem.LiveConfiguration.Builder()\n'
+                '                                .setTargetOffsetMs(1_000)\n'
+                '                                .setMinOffsetMs(500)\n'
+                '                                .setMaxOffsetMs(3_000)\n'
+                '                                .build())\n'
+                '                        .build();\n'
+                '                return new HlsMediaSource.Factory(factory)\n'
+                '                        .setLoadErrorHandlingPolicy(new HlsErrorHandlingPolicy())\n'
+                '                        .createMediaSource(hlsItem);',
+                'hls-live-edge')
 
-          app = Path('app/src/main/java/com/cabletv/player/App.java')
-          app_text = app.read_text(encoding='utf-8')
-          anchor = '        TlsCompat.init(this);\n'
-          inject = (
-              '        // Preset IPTV URLs on every launch.\n'
-              f'        AppConfig.setM3uUrl("{m3u}");\n'
-              f'        AppConfig.setEpgUrl("{epg}");\n'
-          )
-          if anchor not in app_text:
-              raise SystemExit('App.java anchor not found')
-          app_text = app_text.replace(anchor, anchor + inject, 1)
-          app.write_text(app_text, encoding='utf-8')
+          # ---------- 4. 内置本地 M3U：App.java ----------
+          app_path = 'app/src/main/java/com/cabletv/player/App.java'
+          app = Path(app_path).read_text(encoding='utf-8')
+
+          app = app.replace('import android.app.Application;\nimport android.util.Log;',
+                            'import android.app.Application;\n'
+                            'import android.text.TextUtils;\n'
+                            'import android.util.Log;', 1)
+          app = app.replace('import com.cabletv.player.util.TlsCompat;\n',
+                            'import com.cabletv.player.util.TlsCompat;\n'
+                            'import com.cabletv.player.util.LocalPlaylistFolder;\n'
+                            '\n'
+                            'import java.io.File;\n'
+                            'import java.io.FileOutputStream;\n'
+                            'import java.io.IOException;\n'
+                            'import java.io.InputStream;\n'
+                            'import java.io.OutputStream;\n', 1)
+          app = app.replace('    private static final String TAG = "CableTV";\n',
+                            '    private static final String TAG = "CableTV";\n'
+                            '    private static final String ASSET_M3U_PATH = "playlists/default.m3u";\n'
+                            '    private static final boolean FORCE_OVERWRITE_BUILTIN_M3U = true;\n', 1)
+          app = app.replace('        Hawk.init(this).build();\n',
+                            '        Hawk.init(this).build();\n'
+                            '        installBundledPlaylistIfNeeded();\n', 1)
+
+          helpers = '''
+          /**
+           * Copies the bundled M3U into LiteTV's standard private playlist slot and selects it.
+           * Local file paths take priority over URLs in ChannelRepository, so this becomes the
+           * active channel list on first launch.
+           */
+          private void installBundledPlaylistIfNeeded() {
+              String configuredUrl = AppConfig.getM3uUrl();
+              String configuredPath = AppConfig.getM3uFilePath();
+              boolean userAlreadyHasSource =
+                      !TextUtils.isEmpty(configuredUrl) || !TextUtils.isEmpty(configuredPath);
+              if (userAlreadyHasSource && !FORCE_OVERWRITE_BUILTIN_M3U) {
+                  return;
+              }
+              File slot = LocalPlaylistFolder.playlistSlot(this);
+              if ((!slot.exists() || FORCE_OVERWRITE_BUILTIN_M3U)
+                      && copyAssetToFile(ASSET_M3U_PATH, slot)) {
+                  AppConfig.setM3uFilePath(slot.getAbsolutePath());
+                  return;
+              }
+              if (slot.exists()) {
+                  AppConfig.setM3uFilePath(slot.getAbsolutePath());
+              } else {
+                  Log.e(TAG, "Bundled M3U copy failed: " + ASSET_M3U_PATH);
+              }
+          }
+
+          private boolean copyAssetToFile(String assetPath, File target) {
+              File dir = target.getParentFile();
+              if (dir != null && !dir.exists() && !dir.mkdirs()) {
+                  Log.e(TAG, "Cannot create playlist dir: " + dir);
+                  return false;
+              }
+              File tmp = new File(dir, target.getName() + ".tmp");
+              try (InputStream in = getAssets().open(assetPath);
+                   OutputStream out = new FileOutputStream(tmp)) {
+                  byte[] buffer = new byte[8192];
+                  int len;
+                  while ((len = in.read(buffer)) > 0) {
+                      out.write(buffer, 0, len);
+                  }
+                  out.flush();
+              } catch (IOException e) {
+                  Log.e(TAG, "Cannot copy asset playlist: " + assetPath, e);
+                  tmp.delete();
+                  return false;
+              }
+              if (target.exists() && !target.delete()) {
+                  Log.e(TAG, "Cannot replace old playlist file: " + target);
+                  tmp.delete();
+                  return false;
+              }
+              if (!tmp.renameTo(target)) {
+                  Log.e(TAG, "Cannot move copied playlist into place: " + target);
+                  tmp.delete();
+                  return false;
+              }
+              return true;
+          }
+          '''
+          idx = app.rfind('}')
+          app = app[:idx] + helpers + '\n' + app[idx:]
+          Path(app_path).write_text(app, encoding='utf-8')
+          print('patched: bundled-m3u-app-java')
           PY
 
       - name: Create gradle.properties
@@ -141,9 +264,6 @@ jobs:
           tag_name: preset-${{ github.run_number }}
           name: LiteTV preset build ${{ github.run_number }}
           body: |
-            Automatically built LiteTV with preset IPTV URLs.
-
-            - M3U: ${{ env.M3U_URL }}
-            - EPG: ${{ env.EPG_URL }}
+            Automatically built LiteTV with splash screen, buffering tuning and bundled M3U.
           prerelease: true
           files: artifacts/*.apk
